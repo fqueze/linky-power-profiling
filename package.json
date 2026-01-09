@@ -1,0 +1,22 @@
+{
+  "name": "linky-power-profiling",
+  "version": "1.0.0",
+  "description": "Node.js tool for Linky energy meter TIC data with web interface and Firefox Profiler export",
+  "main": "linky-server.js",
+  "scripts": {
+    "start": "node linky-server.js",
+    "server": "node linky-server.js"
+  },
+  "keywords": [
+    "power-profiling",
+    "linky",
+    "tic",
+    "energy-meter",
+    "firefox-profiler"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "serialport": "^12.0.0"
+  }
+}
