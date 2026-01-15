@@ -12,99 +12,129 @@ class TICParser extends EventEmitter {
     super();
     this.buffer = '';
     this.currentFrame = {};
+    this.debugEnabled = false;
+    this.inFrame = false;
+    this.currentFieldLine = '';
+    this.frameStartTime = null;
+    this.fieldStartTime = null;
+  }
+
+  /**
+   * Enable or disable debug event emission
+   */
+  setDebug(enabled) {
+    this.debugEnabled = enabled;
+  }
+
+  /**
+   * Emit a debug event
+   */
+  emitDebug(type, data = null) {
+    if (this.debugEnabled) {
+      this.emit('debug', { type, data });
+    }
   }
 
   /**
    * Calculate TIC checksum for a field
-   * Checksum = (sum of all ASCII codes in label + space + data) & 0x3F + 0x20
+   * Checksum = (sum of all ASCII codes in checksummed text) & 0x3F + 0x20
    */
-  calculateChecksum(label, data) {
+  calculateChecksum(text) {
     let sum = 0;
-    for (let char of label + ' ' + data) {
+    for (let char of text) {
       sum += char.charCodeAt(0);
     }
     return String.fromCharCode((sum & 0x3F) + 0x20);
   }
 
   /**
-   * Verify checksum of a TIC field
-   */
-  verifyChecksum(label, data, checksum) {
-    return this.calculateChecksum(label, data) === checksum;
-  }
-
-  /**
    * Parse a single TIC field line
    * Format: LABEL DATA CHECKSUM
    */
-  parseField(line) {
-    // Split by space - format is "LABEL DATA CHECKSUM"
-    const parts = line.trim().split(' ');
-    if (parts.length < 3) {
+  parseField(line, startTime, endTime) {
+    // Field format is: LABEL<space>DATA<space>CHECKSUM
+    // Checksum is calculated over: LABEL<space>DATA
+    // Checksum is exactly 1 character (can be a space: 0x20)
+
+    // Match: ((LABEL) (space) (DATA)) (space) (CHECKSUM)
+    // Nested groups capture both checksummed text and its components
+    const match = line.match(/^((\S+) (.+)) (.)$/);
+
+    if (!match) {
+      this.emitDebug('parse-error', { reason: 'Invalid field format', line: line });
       return null;
     }
 
-    const label = parts[0];
-    const checksum = parts[parts.length - 1];
-    const data = parts.slice(1, -1).join(' ');
+    const [, checksummedText, label, data, checksum] = match;
 
     // Verify checksum
-    if (!this.verifyChecksum(label, data, checksum)) {
-      console.error(`Checksum error for ${label}: expected ${this.calculateChecksum(label, data)}, got ${checksum}`);
+    const expectedChecksum = this.calculateChecksum(checksummedText);
+    if (checksum !== expectedChecksum) {
+      console.error(`Checksum error for ${label}: expected ${expectedChecksum}, got ${checksum}`);
+      this.emitDebug('checksum-error', { label, expected: expectedChecksum, got: checksum });
       return null;
     }
 
+    this.emitDebug('field-parsed', { label, data, startTime, endTime });
     return { label, data };
   }
 
   /**
-   * Parse TIC data stream
+   * Parse TIC data stream incrementally
    * Frames are delimited by STX (0x02) and ETX (0x03)
-   * Each field ends with CR (0x0D), optionally followed by LF (0x0A)
+   * Each field line format: LF (0x0A) + field content + CR (0x0D)
    */
   parse(chunk) {
-    this.buffer += chunk;
-
-    // Look for complete frames (STX...ETX)
     const STX = '\x02';
     const ETX = '\x03';
     const CR = '\x0D';
     const LF = '\x0A';
 
-    let startIndex;
-    while ((startIndex = this.buffer.indexOf(STX)) !== -1) {
-      const endIndex = this.buffer.indexOf(ETX, startIndex);
+    // Process character by character for real-time field parsing
+    for (let i = 0; i < chunk.length; i++) {
+      const char = chunk[i];
 
-      if (endIndex === -1) {
-        // Incomplete frame, wait for more data
-        break;
-      }
-
-      // Extract frame content (between STX and ETX)
-      const frameContent = this.buffer.substring(startIndex + 1, endIndex);
-      this.buffer = this.buffer.substring(endIndex + 1);
-
-      // Parse fields in the frame
-      // Split by CR or LF (TIC can use either CR, LF, or CRLF as line endings)
-      const lines = frameContent.split(/[\r\n]+/).filter(line => line.trim().length > 0);
-      const frame = {};
-
-      for (const line of lines) {
-        const field = this.parseField(line);
-        if (field) {
-          frame[field.label] = field.data;
+      if (char === STX) {
+        // Start of new frame
+        this.frameStartTime = Date.now();
+        this.emitDebug('frame-start', { startTime: this.frameStartTime });
+        this.inFrame = true;
+        this.currentFrame = {};
+        this.currentFieldLine = '';
+      } else if (char === ETX) {
+        // End of frame
+        if (this.inFrame && Object.keys(this.currentFrame).length > 0) {
+          this.emitDebug('frame-end', {
+            fields: Object.keys(this.currentFrame).length,
+            startTime: this.frameStartTime,
+            endTime: Date.now()
+          });
+          this.emitFrame(this.currentFrame);
+        }
+        this.inFrame = false;
+        this.currentFrame = {};
+        this.currentFieldLine = '';
+        this.frameStartTime = null;
+      } else if (this.inFrame) {
+        if (char === LF) {
+          // Start of new field line
+          this.fieldStartTime = Date.now();
+          this.currentFieldLine = '';
+        } else if (char === CR) {
+          // End of field line - parse it now
+          if (this.currentFieldLine.trim().length > 0 && this.fieldStartTime) {
+            const field = this.parseField(this.currentFieldLine, this.fieldStartTime, Date.now());
+            if (field) {
+              this.currentFrame[field.label] = field.data;
+            }
+          }
+          this.currentFieldLine = '';
+          this.fieldStartTime = null;
+        } else {
+          // Accumulate field content
+          this.currentFieldLine += char;
         }
       }
-
-      // Only emit frame if it has data
-      if (Object.keys(frame).length > 0) {
-        this.emitFrame(frame);
-      }
-    }
-
-    // Keep only the data after the last processed frame
-    if (startIndex > 0) {
-      this.buffer = this.buffer.substring(startIndex);
     }
   }
 

@@ -16,6 +16,7 @@ const url = require('url');
 const fs = require('fs');
 const path = require('path');
 const { SerialPort } = require('serialport');
+const { WebSocketServer } = require('ws');
 const TICParser = require('./tic-parser.js');
 
 const PORT = process.env.PORT || 2123;
@@ -36,6 +37,7 @@ let deviceInfo = {
 let serialPort = null;
 let ticParser = null;
 let isConnected = false;
+let debugClients = new Set();
 
 function sendJSON(res, obj) {
   const json = JSON.stringify(obj);
@@ -74,6 +76,41 @@ async function startSerialConnection() {
     });
 
     ticParser = new TICParser();
+
+    // Listen for debug events
+    ticParser.on('debug', (event) => {
+      const now = Date.now();
+      const timeMs = now - startTime;
+
+      let debugEvent;
+      // For events with start/end times, calculate relative times
+      if (event.data && event.data.startTime !== undefined) {
+        const startTimeMs = event.data.startTime - startTime;
+        const endTimeMs = event.data.endTime ? event.data.endTime - startTime : null;
+
+        debugEvent = {
+          type: event.type,
+          timeMs: timeMs,
+          startTimeMs: startTimeMs,
+          endTimeMs: endTimeMs,
+          data: event.data
+        };
+      } else {
+        debugEvent = {
+          type: event.type,
+          timeMs: timeMs,
+          data: event.data || null
+        };
+      }
+
+      // Send to all connected WebSocket clients
+      const message = JSON.stringify(debugEvent);
+      for (const client of debugClients) {
+        if (client.readyState === 1) { // WebSocket.OPEN
+          client.send(message);
+        }
+      }
+    });
 
     // Listen for parsed frames
     ticParser.on('frame', (frame) => {
@@ -116,6 +153,40 @@ async function startSerialConnection() {
 
     // Parse data as it arrives
     serialPort.on('data', (data) => {
+      // Emit debug event for raw data received
+      if (ticParser.debugEnabled) {
+        const timeMs = Date.now() - startTime;
+        const hexData = Array.from(data).map(b => b.toString(16).padStart(2, '0')).join(' ');
+
+        // Convert to human-readable format
+        const readable = Array.from(data).map(b => {
+          if (b === 0x02) return '\\x02(STX)';
+          if (b === 0x03) return '\\x03(ETX)';
+          if (b === 0x0A) return '\\n';
+          if (b === 0x0D) return '\\r';
+          if (b === 0x20) return ' ';
+          if (b >= 0x21 && b <= 0x7E) return String.fromCharCode(b);
+          return `\\x${b.toString(16).padStart(2, '0')}`;
+        }).join('');
+
+        const debugEvent = {
+          type: 'data-received',
+          timeMs: timeMs,
+          data: {
+            bytes: data.length,
+            hex: hexData,
+            readable: `"${readable}"`
+          }
+        };
+
+        // Send to all connected WebSocket clients
+        const message = JSON.stringify(debugEvent);
+        for (const client of debugClients) {
+          if (client.readyState === 1) { // WebSocket.OPEN
+            client.send(message);
+          }
+        }
+      }
       ticParser.parse(data.toString('ascii'));
     });
 
@@ -208,12 +279,44 @@ const app = (req, res) => {
 };
 
 /**
- * Start the HTTP server
+ * Start the HTTP server and WebSocket server
  */
 async function runServer() {
   const server = http.createServer(app);
+
+  // Create WebSocket server for debug events
+  const wss = new WebSocketServer({ server, path: '/debug-ws' });
+
+  wss.on('connection', (ws) => {
+    console.log('Debug client connected via WebSocket');
+    debugClients.add(ws);
+
+    // Enable debug mode when first client connects
+    if (debugClients.size === 1 && ticParser) {
+      ticParser.setDebug(true);
+      console.log('Debug mode enabled');
+    }
+
+    ws.on('close', () => {
+      console.log('Debug client disconnected');
+      debugClients.delete(ws);
+
+      // Disable debug mode when no clients connected
+      if (debugClients.size === 0 && ticParser) {
+        ticParser.setDebug(false);
+        console.log('Debug mode disabled');
+      }
+    });
+
+    ws.on('error', (error) => {
+      console.error('WebSocket error:', error);
+      debugClients.delete(ws);
+    });
+  });
+
   server.listen(PORT, "0.0.0.0", () => {
-    console.log(`\n✓ Server running at http://localhost:${PORT}/\n`);
+    console.log(`\n✓ Server running at http://localhost:${PORT}/`);
+    console.log(`✓ WebSocket debug endpoint: ws://localhost:${PORT}/debug-ws\n`);
   });
 
   // Handle shutdown
@@ -222,6 +325,7 @@ async function runServer() {
     if (serialPort && serialPort.isOpen) {
       serialPort.close();
     }
+    wss.close();
     server.close();
     process.exit(0);
   });

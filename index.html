@@ -230,6 +230,7 @@ code {
 .profile > table.power tr:last-of-type > td:first-of-type { border-radius: 0px; }
 .profile > table.power tr:first-of-type > td:last-of-type { border-bottom-right-radius: 0px; }
 .profile > table.power tr:last-of-type > td:last-of-type { border-top-right-radius: 0px; }
+.profile > table.power tr:last-child td:last-child { border-bottom-right-radius: 6px; }
 
 .profiler-link {
   background-position: center;
@@ -337,6 +338,69 @@ footer a {
   fill: #042f2e;
 }
 
+.debug-section {
+  margin: 1.5em 0;
+}
+
+.debug-section label {
+  display: block;
+  margin-bottom: 0.5em;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.debug-section input[type="checkbox"] {
+  margin-right: 0.5em;
+  cursor: pointer;
+}
+
+.debug-log {
+  background-color: #ffffff;
+  border: 1px solid #d1d5db;
+  border-radius: 4px;
+  padding: 0.5em;
+  max-height: 300px;
+  overflow-y: auto;
+  font-family: "Courier New", Courier, monospace;
+  font-size: 0.85em;
+  line-height: 1.4;
+  margin-top: 0.5em;
+  display: none;
+}
+
+.debug-section.debug-enabled .debug-log {
+  display: block;
+}
+
+.debug-log-entry {
+  padding: 0.2em 0;
+  border-bottom: 1px solid #e5e7eb;
+}
+
+.debug-log-entry:last-child {
+  border-bottom: none;
+}
+
+.debug-log-entry .timestamp {
+  color: #6b7280;
+  margin-right: 0.5em;
+  font-family: "Courier New", Courier, monospace;
+}
+
+.debug-log-entry .type {
+  font-weight: bold;
+  margin-right: 0.5em;
+  color: #dc2626;
+}
+
+.debug-log-entry .message {
+  font-family: "Courier New", Courier, monospace;
+}
+
+.debug-log-entry.frame-start .message { color: #059669; font-weight: bold; }
+.debug-log-entry.frame-end .message { color: #0284c7; font-weight: bold; }
+.debug-log-entry.field-parsed .message { color: #042f2e; }
+
   </style>
 </head>
 <body>
@@ -380,6 +444,15 @@ footer a {
       <tr><th>Subscribed</th><td colspan="3"><span id="subscribedPower">—</span></td></tr>
     </table>
   </div>
+
+  <div class="debug-section" id="debugSection">
+    <label>
+      <input type="checkbox" id="debugCheckbox">
+      Show debug events
+    </label>
+    <div class="debug-log" id="debugLog"></div>
+  </div>
+
   </div>
   <script type="application/javascript">
     const UPDATE_INTERVAL_MS = 2000;  // TIC updates roughly every 1-2 seconds
@@ -634,6 +707,12 @@ footer a {
     let processedSamples = 0;
     let lastUpdateTime = null;
     let lastError = null;
+    let debugEvents = [];
+    let debugCheckbox = null;
+    let debugLog = null;
+    let debugSection = null;
+    let debugEnabled = false;
+    let debugWebSocket = null;
 
     function setIndicatorStatus(status) {
       const indicator = document.getElementById("statusIndicator");
@@ -738,6 +817,163 @@ footer a {
 
     addChartTooltip(document.getElementById('totalChart'), () => powerData);
 
+    // Debug event handling
+    function formatTimestamp(timeMs) {
+      const seconds = Math.floor(timeMs / 1000);
+      const ms = timeMs % 1000;
+      return `${seconds}.${ms.toString().padStart(3, '0')}s`;
+    }
+
+    function addDebugLogEntry(event) {
+      if (!debugLog) return;
+
+      // Skip data-received events - too verbose
+      if (event.type === 'data-received') return;
+
+      const entry = document.createElement('div');
+      entry.className = `debug-log-entry ${event.type}`;
+
+      const timestamp = document.createElement('span');
+      timestamp.className = 'timestamp';
+      timestamp.textContent = formatTimestamp(event.timeMs);
+
+      const message = document.createElement('span');
+      message.className = 'message';
+
+      // Format message based on event type
+      if (event.type === 'field-parsed' && event.data) {
+        // Show as "LABEL: value" without the type prefix
+        message.textContent = `${event.data.label}: ${event.data.data}`;
+      } else if (event.type === 'frame-start') {
+        message.textContent = 'Frame start';
+      } else if (event.type === 'frame-end' && event.data) {
+        message.textContent = `Frame end (${event.data.fields} fields)`;
+      } else if (event.type === 'checksum-error' && event.data) {
+        const type = document.createElement('span');
+        type.className = 'type';
+        type.textContent = 'ERROR';
+        entry.appendChild(timestamp);
+        entry.appendChild(type);
+        message.textContent = `${event.data.label}: checksum mismatch (expected ${event.data.expected}, got ${event.data.got})`;
+        entry.appendChild(message);
+        debugLog.appendChild(entry);
+        trimAndScrollDebugLog();
+        return;
+      } else if (event.type === 'parse-error' && event.data) {
+        const type = document.createElement('span');
+        type.className = 'type';
+        type.textContent = 'ERROR';
+        entry.appendChild(timestamp);
+        entry.appendChild(type);
+        message.textContent = `Parse error: ${event.data.reason} (line: "${event.data.line}")`;
+        entry.appendChild(message);
+        debugLog.appendChild(entry);
+        trimAndScrollDebugLog();
+        return;
+      } else {
+        message.textContent = event.data ? JSON.stringify(event.data) : event.type;
+      }
+
+      entry.appendChild(timestamp);
+      entry.appendChild(message);
+
+      debugLog.appendChild(entry);
+      trimAndScrollDebugLog();
+    }
+
+    function trimAndScrollDebugLog() {
+      // Limit number of entries to prevent performance issues
+      while (debugLog.children.length > 500) {
+        debugLog.removeChild(debugLog.firstChild);
+      }
+
+      // Only auto-scroll if user is already near bottom (within 100px)
+      const isNearBottom = debugLog.scrollHeight - debugLog.scrollTop - debugLog.clientHeight < 100;
+      if (isNearBottom) {
+        debugLog.scrollTop = debugLog.scrollHeight;
+      }
+    }
+
+    function connectDebugWebSocket() {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${window.location.host}/debug-ws`;
+
+      debugWebSocket = new WebSocket(wsUrl);
+
+      debugWebSocket.onopen = () => {
+        console.log('Debug WebSocket connected');
+        debugEnabled = true;
+        debugSection.classList.add('debug-enabled');
+        debugEvents = [];
+        debugLog.innerHTML = '';
+      };
+
+      debugWebSocket.onmessage = (event) => {
+        try {
+          const debugEvent = JSON.parse(event.data);
+          debugEvents.push(debugEvent);
+          addDebugLogEntry(debugEvent);
+        } catch (error) {
+          console.error('Failed to parse debug event:', error);
+        }
+      };
+
+      debugWebSocket.onerror = (error) => {
+        console.error('Debug WebSocket error:', error);
+      };
+
+      debugWebSocket.onclose = () => {
+        console.log('Debug WebSocket disconnected');
+        debugEnabled = false;
+        debugWebSocket = null;
+
+        // Auto-reconnect if checkbox is still checked
+        if (debugCheckbox && debugCheckbox.checked) {
+          setTimeout(() => {
+            console.log('Reconnecting debug WebSocket...');
+            connectDebugWebSocket();
+          }, 3000);
+        }
+      };
+    }
+
+    function enableDebug() {
+      if (debugWebSocket) return;
+      connectDebugWebSocket();
+    }
+
+    function disableDebug() {
+      if (debugWebSocket) {
+        debugWebSocket.close();
+        debugWebSocket = null;
+      }
+      debugEnabled = false;
+      debugSection.classList.remove('debug-enabled');
+      debugEvents = [];
+      debugLog.innerHTML = '';
+    }
+
+    function initDebugUI() {
+      debugCheckbox = document.getElementById('debugCheckbox');
+      debugLog = document.getElementById('debugLog');
+      debugSection = document.getElementById('debugSection');
+
+      debugCheckbox.addEventListener('change', (e) => {
+        if (e.target.checked) {
+          enableDebug();
+        } else {
+          disableDebug();
+        }
+      });
+
+      // If checkbox is already checked on page load (browser persistence), connect
+      if (debugCheckbox.checked) {
+        enableDebug();
+      }
+    }
+
+    initDebugUI();
+
     fetch('/info').then(r => r.json()).then(info => {
       deviceName = info.device_name;
       meterId = info.meter_id;
@@ -804,6 +1040,64 @@ footer a {
           graphs: [{key: "a", color: "red", type: "line-filled"}],
         }
       ];
+
+      // Add debug marker schemas if debug events exist
+      if (debugEvents.length > 0) {
+        profile.meta.markerSchema.push(
+          {
+            name: "data",
+            tooltipLabel: "{marker.data.bytes} bytes: {marker.data.readable}",
+            tableLabel: "{marker.data.bytes} bytes: {marker.data.readable}",
+            display: ["marker-chart", "marker-table"],
+            data: [
+              {key: "bytes", label: "Bytes", format: "integer"},
+              {key: "hex", label: "Hex", format: "string"},
+              {key: "readable", label: "Data", format: "string"}
+            ]
+          },
+          {
+            name: "frame",
+            tooltipLabel: "TIC Frame: {marker.data.fields} fields",
+            tableLabel: "TIC Frame ({marker.data.fields} fields)",
+            display: ["marker-chart", "marker-table"],
+            data: [
+              {key: "fields", label: "Fields", format: "integer"}
+            ]
+          },
+          {
+            name: "field",
+            tooltipLabel: "{marker.data.label} = {marker.data.data}",
+            tableLabel: "{marker.data.label}: {marker.data.data}",
+            chartLabel: "{marker.data.label}",
+            display: ["marker-chart", "marker-table"],
+            data: [
+              {key: "label", label: "Label", format: "string"},
+              {key: "data", label: "Data", format: "string"}
+            ]
+          },
+          {
+            name: "checksum-error",
+            tooltipLabel: "Checksum error: {marker.data.label}",
+            tableLabel: "Checksum error: {marker.data.label}",
+            display: ["marker-chart", "marker-table"],
+            data: [
+              {key: "label", label: "Label", format: "string"},
+              {key: "expected", label: "Expected", format: "string"},
+              {key: "got", label: "Got", format: "string"}
+            ]
+          },
+          {
+            name: "parse-error",
+            tooltipLabel: "Parse error: {marker.data.reason}",
+            tableLabel: "Parse error: {marker.data.reason}",
+            display: ["marker-chart", "marker-table"],
+            data: [
+              {key: "reason", label: "Reason", format: "string"},
+              {key: "line", label: "Line", format: "string"}
+            ]
+          }
+        );
+      }
 
       let times = sampleTimesData.map(t => Math.round(t));
       // Use the actual server start time if available, otherwise fall back to calculation
@@ -893,11 +1187,84 @@ footer a {
         markers.data.push(data);
       }
 
+      function addDurationMarker(startTime, endTime, nameIndex, data) {
+        markers.startTime.push(startTime);
+        markers.endTime.push(endTime);
+        markers.phase.push(1);  // Phase 1 = interval marker
+        markers.category.push(0);
+        markers.name.push(nameIndex);
+        markers.data.push(data);
+      }
+
       let currentIndex = stringTable._array.length;
       stringTable._array.push("Current");
       for (let i = 0; i < currentData.length; ++i) {
         if (currentData[i] !== null) {
           addInstantMarker(times[i], currentIndex, {type: "amp", a: currentData[i]});
+        }
+      }
+
+      // Add debug event markers
+      if (debugEvents.length > 0) {
+        // Create string table indices for marker names
+        const dataIndex = stringTable._array.length;
+        stringTable._array.push("data");
+        const frameIndex = stringTable._array.length;
+        stringTable._array.push("frame");
+        const fieldIndex = stringTable._array.length;
+        stringTable._array.push("field");
+        const checksumErrorIndex = stringTable._array.length;
+        stringTable._array.push("checksum-error");
+        const parseErrorIndex = stringTable._array.length;
+        stringTable._array.push("parse-error");
+
+        // Add each debug event as appropriate marker type
+        for (const event of debugEvents) {
+          if (event.type === 'data-received') {
+            const markerTime = Math.round(event.timeMs);
+            const markerData = { type: 'data' };
+            if (event.data) {
+              Object.assign(markerData, event.data);
+            }
+            addInstantMarker(markerTime, dataIndex, markerData);
+          } else if (event.type === 'frame-start' || event.type === 'frame-end') {
+            // Collect frame start/end pairs and create duration markers
+            // frame-end event has both startTimeMs and endTimeMs
+            if (event.type === 'frame-end' && event.startTimeMs !== undefined && event.endTimeMs !== undefined) {
+              const startTime = Math.round(event.startTimeMs);
+              const endTime = Math.round(event.endTimeMs);
+              const markerData = {
+                type: 'frame',
+                fields: event.data ? event.data.fields : 0
+              };
+              addDurationMarker(startTime, endTime, frameIndex, markerData);
+            }
+          } else if (event.type === 'field-parsed') {
+            if (event.data && event.data.startTime !== undefined && event.data.endTime !== undefined) {
+              const startTime = Math.round(event.data.startTime - serverStartTime);
+              const endTime = Math.round(event.data.endTime - serverStartTime);
+              const markerData = {
+                type: 'field',
+                label: event.data.label,
+                data: event.data.data
+              };
+              addDurationMarker(startTime, endTime, fieldIndex, markerData);
+            }
+          } else if (event.type === 'checksum-error') {
+            const markerTime = Math.round(event.timeMs);
+            const markerData = { type: event.type };
+            if (event.data) {
+              Object.assign(markerData, event.data);
+            }
+            addInstantMarker(markerTime, checksumErrorIndex, markerData);
+          } else if (event.type === 'parse-error') {
+            const markerTime = Math.round(event.timeMs);
+            const markerData = { type: event.type };
+            if (event.data) {
+              Object.assign(markerData, event.data);
+            }
+            addInstantMarker(markerTime, parseErrorIndex, markerData);
+          }
         }
       }
 
