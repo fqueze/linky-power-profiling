@@ -372,6 +372,14 @@ footer a {
   display: block;
 }
 
+.debug-enabled-only {
+  display: none;
+}
+
+.debug-section.debug-enabled .debug-enabled-only {
+  display: block;
+}
+
 .debug-log-entry {
   padding: 0.2em 0;
   border-bottom: 1px solid #e5e7eb;
@@ -451,6 +459,15 @@ footer a {
       Show debug events
     </label>
     <div class="debug-log" id="debugLog"></div>
+    <div class="debug-enabled-only" style="margin-top: 0.5em;">
+      <label style="display: block;">
+        <input type="checkbox" id="includeUSBPower">
+        Include <a href="https://github.com/fqueze/usb-power-profiling" target="_blank">USB power data</a> in profiles
+      </label>
+      <label style="display: block; margin-left: 1.5em; margin-top: 0.25em;">
+        Server: <input type="text" id="usbPowerServer" value="localhost:2121" style="width: 150px;">
+      </label>
+    </div>
   </div>
 
   </div>
@@ -1031,6 +1048,42 @@ footer a {
       let profile = JSON.parse(baseProfile);
       if (powerData.length === 0) return null;
 
+      let times = sampleTimesData.map(t => Math.round(t));
+      const startTime = serverStartTime;
+
+      // Fetch USB power data if debug and USB checkboxes are both enabled
+      let usbPowerCounters = [];
+      if (debugEnabled && document.getElementById('includeUSBPower').checked) {
+        try {
+          // Fetch power data for the profile time range
+          const usbServer = document.getElementById('usbPowerServer').value;
+          const response = await fetch(`http://${usbServer}/power?start=${startTime}&end=${lastUpdateTime}`);
+          if (response.ok) {
+            const geckoCounters = await response.json();
+            // Convert from Gecko format to processed profile format
+            for (const counter of geckoCounters) {
+              const times = counter.samples.data.map(d => d[0]);
+              const counts = counter.samples.data.map(d => d[1]);
+              usbPowerCounters.push({
+                name: counter.name,
+                category: counter.category,
+                description: counter.description,
+                pid: "0",
+                mainThreadIndex: 0,
+                samples: {
+                  time: times,
+                  count: counts,
+                  length: times.length
+                }
+              });
+            }
+            console.log('Fetched USB power data:', usbPowerCounters.length, 'devices');
+          }
+        } catch (error) {
+          console.error('Failed to fetch USB power data:', error);
+        }
+      }
+
       profile.meta.markerSchema = [
         {
           name: "amp",
@@ -1098,10 +1151,6 @@ footer a {
           }
         );
       }
-
-      let times = sampleTimesData.map(t => Math.round(t));
-      // Use the actual server start time if available, otherwise fall back to calculation
-      const startTime = serverStartTime || (lastUpdateTime - times.at(-1));
 
       let avgInterval = 1000;
       if (times.length > 1) {
@@ -1178,6 +1227,13 @@ footer a {
         });
       }
 
+      // Add USB power data counters if available
+      if (usbPowerCounters.length > 0) {
+        for (const counter of usbPowerCounters) {
+          profile.counters.push(counter);
+        }
+      }
+
       function addInstantMarker(startTime, nameIndex, data) {
         markers.startTime.push(startTime);
         markers.endTime.push(null);
@@ -1219,9 +1275,10 @@ footer a {
         stringTable._array.push("parse-error");
 
         // Add each debug event as appropriate marker type
+        // Use microsecond precision (3 decimal places) for debug markers to match USB power data
         for (const event of debugEvents) {
           if (event.type === 'data-received') {
-            const markerTime = Math.round(event.timeMs);
+            const markerTime = event.timeMs;
             const markerData = { type: 'data' };
             if (event.data) {
               Object.assign(markerData, event.data);
@@ -1231,8 +1288,8 @@ footer a {
             // Collect frame start/end pairs and create duration markers
             // frame-end event has both startTimeMs and endTimeMs
             if (event.type === 'frame-end' && event.startTimeMs !== undefined && event.endTimeMs !== undefined) {
-              const startTime = Math.round(event.startTimeMs);
-              const endTime = Math.round(event.endTimeMs);
+              const startTime = event.startTimeMs;
+              const endTime = event.endTimeMs;
               const markerData = {
                 type: 'frame',
                 fields: event.data ? event.data.fields : 0
@@ -1241,8 +1298,8 @@ footer a {
             }
           } else if (event.type === 'field-parsed') {
             if (event.data && event.data.startTime !== undefined && event.data.endTime !== undefined) {
-              const startTime = Math.round(event.data.startTime - serverStartTime);
-              const endTime = Math.round(event.data.endTime - serverStartTime);
+              const startTime = event.data.startTime - serverStartTime;
+              const endTime = event.data.endTime - serverStartTime;
               const markerData = {
                 type: 'field',
                 label: event.data.label,
@@ -1251,14 +1308,14 @@ footer a {
               addDurationMarker(startTime, endTime, fieldIndex, markerData);
             }
           } else if (event.type === 'checksum-error') {
-            const markerTime = Math.round(event.timeMs);
+            const markerTime = event.timeMs;
             const markerData = { type: event.type };
             if (event.data) {
               Object.assign(markerData, event.data);
             }
             addInstantMarker(markerTime, checksumErrorIndex, markerData);
           } else if (event.type === 'parse-error') {
-            const markerTime = Math.round(event.timeMs);
+            const markerTime = event.timeMs;
             const markerData = { type: event.type };
             if (event.data) {
               Object.assign(markerData, event.data);
